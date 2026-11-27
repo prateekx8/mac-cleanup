@@ -144,6 +144,11 @@ def t_traffic_sample(a):
     return {"seconds": seconds, "top": mg.traffic_json(procs), "findings": mg.findings_json(mg.analyze_traffic(procs, seconds))}
 
 
+def t_cpu_monitor(a):
+    """Apps that have stayed over the CPU limit and for how long, plus the recent long-running-CPU alerts."""
+    return mg.cpumon_status()
+
+
 def t_process_check(a):
     procs = mg.heavy_processes(a.get("cpu_percent", mg.HEAVY_CPU), a.get("memory_mb", mg.HEAVY_MEM >> 20) << 20,
                                a.get("include_system", True))
@@ -425,6 +430,9 @@ TOOLS = [
     ("traffic_sample", "Sample live network traffic per process for a few seconds: heavy uploads, outbound scanning, "
      "unsigned or temp-folder programs online, odd ports. Read-only.",
      _obj({"seconds": {"type": "integer", "minimum": 2, "maximum": 30, "default": 6}}), READ_ONLY, t_traffic_sample),
+    ("cpu_monitor", "Long-running CPU use: which apps (helpers added together, simulator apps named) have stayed over "
+     "the CPU limit and for how many hours, and the notifications already sent. The monitor samples every 5 min when the "
+     "user has turned it on (macguard settings cpu_monitor on). Read-only.", _obj(), READ_ONLY, t_cpu_monitor),
     ("process_check", "Processes using heavy CPU or memory, heaviest first. Each is classed system (macOS, root-owned or "
      "this session - never killable), app (part of an app; quitting the app is safer) or background (user program, "
      "safe for macOS to stop). Read-only.",

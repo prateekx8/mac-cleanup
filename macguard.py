@@ -39,6 +39,8 @@ Commands:
                        (--apply stops the safe ones, --before heavy checks readiness for a big build,
                        --focus pauses apps that aren't dev tools, --resume continues them)
   watch                Continuously monitor network, alert on anomalies
+  cpumon               CPU monitor: which apps have used high CPU for hours; with `settings cpu_monitor on`
+                       it checks every 5 min and sends a notification after cpu_alert_hours
   report               Full HTML report (scan + net + security), opens in browser
   ui                   Small local web UI: scan, pick categories, clean, run checks
   doctor               Check prerequisites; --bundle writes a support file
@@ -3326,10 +3328,175 @@ def cmd_watch(args):
             return
 
 
+# ---------------------------------------------------------------- cpu monitor
+
+CPUMON_LABEL = "ai.macguard.cpumon"
+CPUMON_INTERVAL = 300  # seconds between samples when run by launchd
+
+
+def cpumon_file():
+    return os.path.join(STATE_DIR, "cpumon.json")
+
+
+def cpumon_plist():
+    return os.path.join(HOME, "Library/LaunchAgents", CPUMON_LABEL + ".plist")
+
+
+def cpu_group(exe):
+    """The app a process belongs to, so an app's helpers add up: 'Google Chrome', 'Mantra-iOS (Simulator)',
+    'iOS Simulator' for the simulator's own services, else the executable name."""
+    m = re.search(r"/CoreSimulator/Devices/[^/]+/data/Containers/Bundle/Application/[^/]+/([^/]+)\.app/", exe)
+    if m:
+        return f"{m.group(1)} (Simulator)"
+    if "CoreSimulator" in exe:
+        return "iOS Simulator"
+    app = app_bundle(exe)
+    if not app:
+        m = re.search(r"/([^/]+)\.app/", exe)
+        app = m.group(1) if m else ""
+    return app or os.path.basename(exe)
+
+
+def load_cpumon():
+    try:
+        return json.loads(read_text(cpumon_file()))
+    except (OSError, ValueError):
+        return {"last": 0, "groups": {}, "alerts": []}
+
+
+def cpumon_sample(procs=None, now=None, settings=None):
+    """One sample: add up CPU per app, extend or reset each app's high-CPU streak, and notify when an app has
+    stayed over cpu_alert_percent for cpu_alert_hours (again every cpu_alert_hours while it keeps going).
+    A missed sample (the Mac slept) ends every streak. Returns the alerts raised by this sample."""
+    s = settings or load_settings()
+    now = now or time.time()
+    limit, hours = float(s["cpu_alert_percent"]), float(s["cpu_alert_hours"])
+    procs = process_table() if procs is None else procs
+    me = ancestors(procs)
+    usage = {}
+    for p in procs:
+        if p["pid"] in me:
+            continue
+        g = usage.setdefault(cpu_group(p["exe"]), {"cpu": 0.0, "pids": [], "system": True})
+        g["cpu"] += p["cpu"]
+        g["pids"].append(p["pid"])
+        if p["uid"] == os.getuid() and not p["exe"].startswith(SYSTEM_DIRS):
+            g["system"] = False
+    state = load_cpumon()
+    gap = now - state.get("last", 0)
+    if gap > max(3 * CPUMON_INTERVAL, 900):  # first sample, or the Mac was asleep / the monitor stopped
+        state["groups"] = {}
+    groups, alerts = {}, []
+    for name, u in usage.items():
+        if u["cpu"] < limit:
+            continue
+        g = state["groups"].get(name) or {"since": now, "samples": 0, "total": 0.0, "peak": 0.0, "notified": 0}
+        g.update(cpu=round(u["cpu"], 1), pids=sorted(u["pids"])[:20], system=u["system"], seen=now)
+        g["samples"] += 1
+        g["total"] += u["cpu"]
+        g["peak"] = max(g["peak"], round(u["cpu"], 1))
+        dur = now - g["since"]
+        if dur >= hours * 3600 and now - g["notified"] >= hours * 3600:
+            g["notified"] = now
+            avg = g["total"] / g["samples"]
+            msg = (f"{name} has used about {avg:.0f}% CPU for {dur / 3600:.1f} h (peak {g['peak']:.0f}%)."
+                   + (" It is part of macOS." if u["system"] else " Quit it if you don't need it."))
+            alerts.append({"time": now, "name": name, "hours": round(dur / 3600, 1), "avg": round(avg),
+                           "peak": g["peak"], "system": u["system"], "message": msg})
+            notify("High CPU for a long time", msg)
+            log_event("cpu", msg)
+        groups[name] = g
+    state.update(last=now, groups=groups, alerts=(state.get("alerts", []) + alerts)[-50:],
+                 limit=limit, hours=hours)
+    ensure_state()
+    write_json(cpumon_file(), state)
+    return alerts
+
+
+def cpumon_status(now=None):
+    """Apps over the limit right now, longest first, and the last alerts."""
+    now = now or time.time()
+    s, st = load_settings(), load_cpumon()
+    fresh = now - st.get("last", 0) <= max(3 * CPUMON_INTERVAL, 900)
+    busy = [{"name": n, "cpu": g["cpu"], "avg": round(g["total"] / max(g["samples"], 1)), "peak": g["peak"],
+             "hours": round((g["seen"] - g["since"]) / 3600, 2), "since": g["since"], "system": g["system"],
+             "pids": g["pids"]} for n, g in (st.get("groups", {}).items() if fresh else [])]
+    return {"enabled": bool(s["cpu_monitor"]), "running": cpumon_agent_running(), "limit": s["cpu_alert_percent"],
+            "hours": s["cpu_alert_hours"], "last_sample": st.get("last", 0) or None,
+            "busy": sorted(busy, key=lambda b: -b["hours"]), "alerts": list(reversed(st.get("alerts", [])))[:20]}
+
+
+def cpumon_agent_running():
+    return run(["launchctl", "print", f"gui/{os.getuid()}/{CPUMON_LABEL}"])[0] == 0
+
+
+def install_cpumon_agent():
+    """Runs `cpumon --once` every CPUMON_INTERVAL seconds: one ps call, then it exits."""
+    script = os.path.abspath(__file__)
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{CPUMON_LABEL}</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string><string>{script}</string><string>cpumon</string><string>--once</string></array>
+  <key>StartInterval</key><integer>{CPUMON_INTERVAL}</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+  <key>StandardErrorPath</key><string>{STATE_DIR}/cpumon.err</string>
+</dict></plist>
+"""
+    ensure_state()
+    path = cpumon_plist()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    run(["launchctl", "bootout", f"gui/{os.getuid()}", path])
+    with open(path, "w") as fh:
+        fh.write(plist)
+    rc, _, err = run(["launchctl", "bootstrap", f"gui/{os.getuid()}", path])
+    return rc == 0, err
+
+
+def remove_cpumon_agent():
+    run(["launchctl", "bootout", f"gui/{os.getuid()}", cpumon_plist()])
+    if os.path.exists(cpumon_plist()):
+        os.remove(cpumon_plist())
+
+
+def cmd_cpumon(args):
+    if args.once:
+        if not load_settings()["cpu_monitor"]:
+            remove_cpumon_agent()  # stale agent from before the setting was turned off
+            return
+        for a in cpumon_sample():
+            print(a["message"])
+        return
+    if args.json:
+        return print(json.dumps(cpumon_status(), indent=1))
+    st = cpumon_status()
+    state = ("ON, checking every 5 min" if st["running"] else "ON in settings but not running") if st["enabled"] \
+        else "OFF (turn on: macguard settings cpu_monitor on)"
+    print(f"{C['B']}CPU monitor{C['x']}  {state}")
+    print(f"  alerts when one app stays over {st['limit']}% CPU for {st['hours']} h "
+          f"(change: macguard settings cpu_alert_percent / cpu_alert_hours)")
+    if st["busy"]:
+        print(f"\n  {C['B']}Busy now{C['x']}")
+        for b in st["busy"]:
+            print(f"  {b['name']:<36} {b['cpu']:>5.0f}% now, ~{b['avg']}% for {b['hours']:.1f} h"
+                  + (f"  {C['d']}macOS{C['x']}" if b["system"] else ""))
+    elif st["enabled"]:
+        print("\n  Nothing over the limit right now.")
+    if st["alerts"]:
+        print(f"\n  {C['B']}Recent alerts{C['x']}")
+        for a in st["alerts"][:10]:
+            print(f"  {dt.datetime.fromtimestamp(a['time']):%d %b %H:%M}  {a['message']}")
+
+
 # ---------------------------------------------------------------- settings
 
 DEFAULT_SETTINGS = {"background_watcher": False, "watch_interval": 60, "focus_allow": [], "focus_hours": 4,
-                    "session_interval": 3, "osv_lookups": False}
+                    "session_interval": 3, "osv_lookups": False,
+                    "cpu_monitor": False, "cpu_alert_percent": 50, "cpu_alert_hours": 2.0}
 
 
 def load_settings():
@@ -3389,7 +3556,10 @@ def cmd_settings(args):
               "\n  macguard settings focus_allow 'Spotify,Figma'   (apps dev focus never pauses; '' clears)"
               "\n  macguard settings focus_hours <hours>           (dev focus resumes by itself after this)"
               "\n  macguard settings session_interval <seconds>    (dev session poll interval, 2-5 advised)"
-              "\n  macguard settings osv_lookups on|off            (dev session reports ask OSV.dev about npm packages)")
+              "\n  macguard settings osv_lookups on|off            (dev session reports ask OSV.dev about npm packages)"
+              "\n  macguard settings cpu_monitor on|off            (notify when an app uses high CPU for hours)"
+              "\n  macguard settings cpu_alert_percent <percent>   (100 = one full core; default 50)"
+              "\n  macguard settings cpu_alert_hours <hours>       (how long before the notification; default 2)")
         return
     if args.key not in DEFAULT_SETTINGS:
         sys.exit(f"Unknown setting '{args.key}'. Known: {', '.join(DEFAULT_SETTINGS)}")
@@ -3402,10 +3572,21 @@ def cmd_settings(args):
         s[args.key] = args.value.lower() in ("on", "true", "1")
     elif isinstance(DEFAULT_SETTINGS[args.key], list):
         s[args.key] = [x.strip().lower() for x in args.value.split(",") if x.strip()]
+    elif isinstance(DEFAULT_SETTINGS[args.key], float):
+        s[args.key] = float(args.value)
     else:
         s[args.key] = int(args.value)
     save_settings(s)
-    if args.key.startswith(("focus_", "session_", "osv_")):
+    if args.key == "cpu_monitor":
+        if s["cpu_monitor"]:
+            ok, err = install_cpumon_agent()
+            print(f"CPU monitor ON: checks every 5 min and notifies when one app stays over {s['cpu_alert_percent']}% "
+                  f"CPU for {s['cpu_alert_hours']} h." if ok else f"Setting saved, but launchctl failed: {err}")
+        else:
+            remove_cpumon_agent()
+            print("CPU monitor OFF.")
+        return
+    if args.key.startswith(("focus_", "session_", "osv_", "cpu_")):
         print(f"{args.key} = {s[args.key]}")
         return
     # apply: the background agent exists only while the setting is on
@@ -3883,6 +4064,8 @@ def cmd_ui(args):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 return self.wfile.write(data)
+            if self.path == "/api/cpumon":
+                return self.send(200, cpumon_status())
             if self.path == "/api/procs":
                 procs = heavy_processes()
                 return self.send(200, [{k: p[k] for k in ("pid", "name", "exe", "cpu", "mem", "elapsed", "kind",
@@ -4057,6 +4240,17 @@ def cmd_ui(args):
                 s = load_settings()
                 if "background_watcher" in body:
                     s["background_watcher"] = bool(body["background_watcher"])
+                for k, lo, hi in (("cpu_alert_percent", 5, 1600), ("cpu_alert_hours", 0.25, 48)):
+                    if k in body:
+                        try:
+                            s[k] = type(DEFAULT_SETTINGS[k])(min(hi, max(lo, float(body[k]))))
+                        except (TypeError, ValueError):
+                            return self.send(400, {"error": f"{k} must be a number"})
+                if "cpu_monitor" in body or "cpu_alert_percent" in body or "cpu_alert_hours" in body:
+                    s["cpu_monitor"] = bool(body.get("cpu_monitor", s["cpu_monitor"]))
+                    save_settings(s)
+                    (install_cpumon_agent() if s["cpu_monitor"] else remove_cpumon_agent())
+                    return self.send(200, s)
                 save_settings(s)
                 if s["background_watcher"]:
                     install_agent(s["watch_interval"])
@@ -4370,6 +4564,9 @@ def main():
     p = sub.add_parser("alerts", help="local security alert log")
     p.add_argument("--limit", type=int, default=50); p.add_argument("--min", choices=["info", "warning", "critical"], default="info")
     p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_devsec, devsec="cmd_alerts")
+    p = sub.add_parser("cpumon", help="apps that have used high CPU for hours; notifications via settings cpu_monitor")
+    p.add_argument("--once", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_cpumon)
     p = sub.add_parser("watch"); p.add_argument("--interval", type=int, default=30); p.add_argument("--once", action="store_true")
     p.add_argument("--reset", action="store_true", help="re-learn the baseline")
     p.add_argument("--agent", action="store_true", help=argparse.SUPPRESS); p.set_defaults(fn=cmd_watch)
