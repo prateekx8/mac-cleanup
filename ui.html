@@ -412,6 +412,16 @@ pre.diff{margin:6px 0 0;padding:10px 12px;border-radius:10px;background:var(--gl
   </section>
 
   <section class="panel glass">
+    <div class="ph"><span class="ic">⏱️</span><div class="grow"><h2>CPU monitor</h2><small id="cmTxt">Notifies you when one app keeps using high CPU for hours.</small></div>
+      <label class="switch"><input type="checkbox" id="cmToggle"><span></span></label></div>
+    <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0">
+      <span>Alert after</span><input id="cmHours" type="number" min="0.25" max="48" step="0.25" style="width:70px">
+      <span>hours over</span><input id="cmPct" type="number" min="5" max="1600" step="5" style="width:70px"><span>% CPU (100 = one core)</span>
+      <button class="btn ghost sm" id="cmSave">Save</button><button class="btn ghost sm" id="cmBtn">Refresh</button></div>
+    <div id="cpumon" class="empty">Not checked yet.</div>
+  </section>
+
+  <section class="panel glass">
     <div class="ph"><span class="ic">⚡</span><div class="grow"><h2>Performance</h2><small>What's using CPU, memory and heat · free resources before a big build</small></div>
       <button class="btn ghost sm" id="perfHeavyBtn" title="Also checks free space and what to close before a Unity, Xcode or Android build">Before a build</button>
       <button class="btn ghost sm" id="perfBtn">Check</button></div>
@@ -984,6 +994,29 @@ $("procBtn").onclick = checkProcs;
 $("capBtn").onclick = startCapture; $("capListBtn").onclick = listCaptures;
 loadCaptures().catch(()=>{});
 $("checkAll").onclick = () => { checkSec(); checkNet(); checkApps(); checkTraffic(); checkPerf(false); checkNetlog(); checkProcs(); };
+
+async function checkCpumon(){
+  try {
+    const c = await api("/api/cpumon");
+    $("cmToggle").checked = c.enabled; $("cmHours").value = c.hours; $("cmPct").value = c.limit;
+    $("cmTxt").textContent = c.enabled ? `On — checks every 5 min${c.running ? "" : " (not running)"}; notifies when one app stays over ${c.limit}% CPU for ${c.hours} h.`
+                                       : "Off — turn on to get a notification when one app keeps using high CPU for hours.";
+    const busy = c.busy.map(b => `<div class="app"><div class="n">${esc(b.name)}<small>${b.cpu.toFixed(0)}% now · about ${b.avg}% for ${b.hours.toFixed(1)} h · peak ${b.peak.toFixed(0)}%</small></div>
+      <span class="chip ${b.system?"system":"app"}">${b.system?"macOS":"app"}</span></div>`).join("");
+    const alerts = c.alerts.map(a => `<div class="app"><div class="n">${esc(a.name)}<small>${new Date(a.time*1000).toLocaleString()} · ${esc(a.message)}</small></div></div>`).join("");
+    $("cpumon").className = "";
+    $("cpumon").innerHTML = (busy ? `<div class="list">${busy}</div>` : `<div class="empty">${c.enabled ? "Nothing over the limit right now." : "No data while it's off."}</div>`)
+      + (alerts ? `<h3 style="margin:10px 0 4px">Recent alerts</h3><div class="list">${alerts}</div>` : "");
+  } catch(e){ $("cpumon").textContent = "Failed: " + e.message; }
+}
+async function saveCpumon(body){
+  try { await api("/api/settings", body); toast("CPU monitor saved"); } catch(e){ toast("Failed: " + e.message); }
+  checkCpumon();
+}
+$("cmToggle").onchange = e => saveCpumon({cpu_monitor: e.target.checked});
+$("cmSave").onclick = () => saveCpumon({cpu_alert_hours: +$("cmHours").value, cpu_alert_percent: +$("cmPct").value});
+$("cmBtn").onclick = checkCpumon;
+checkCpumon();
 
 async function loadSettings(){
   const s = await api("/api/settings"); $("wToggle").checked = s.background_watcher;
