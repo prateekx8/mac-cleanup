@@ -145,8 +145,12 @@ def t_traffic_sample(a):
 
 
 def t_cpu_monitor(a):
-    """Apps that have stayed over the CPU limit and for how long, plus the recent long-running-CPU alerts."""
-    return mg.cpumon_status()
+    """Apps that have stayed over the CPU, memory or GPU limit and for how long, the whole GPU's load (heat),
+    the last 24 h per app (peak/average memory, CPU, GPU, how long) and the recent alerts."""
+    st = mg.cpumon_status()
+    if a.get("hours"):
+        st["history"] = mg.usage_history(float(a["hours"]))
+    return st
 
 
 def t_process_check(a):
@@ -430,9 +434,12 @@ TOOLS = [
     ("traffic_sample", "Sample live network traffic per process for a few seconds: heavy uploads, outbound scanning, "
      "unsigned or temp-folder programs online, odd ports. Read-only.",
      _obj({"seconds": {"type": "integer", "minimum": 2, "maximum": 30, "default": 6}}), READ_ONLY, t_traffic_sample),
-    ("cpu_monitor", "Long-running CPU use: which apps (helpers added together, simulator apps named) have stayed over "
-     "the CPU limit and for how many hours, and the notifications already sent. The monitor samples every 5 min when the "
-     "user has turned it on (macguard settings cpu_monitor on). Read-only.", _obj(), READ_ONLY, t_cpu_monitor),
+    ("cpu_monitor", "Long-running CPU, memory and GPU use (what heats the Mac): which apps (helpers added together, "
+     "simulator apps named) have stayed over each limit and for how many hours, the whole GPU's load, a per-app history "
+     "(peak and average memory, average CPU and GPU, how long, since when, process uptime) and the notifications already "
+     "sent. The monitor samples every 5 min when the user has turned it on (macguard settings cpu_monitor on). Read-only.",
+     _obj({"hours": {"type": "number", "minimum": 0.5, "maximum": 36, "default": 24,
+                     "description": "history window"}}), READ_ONLY, t_cpu_monitor),
     ("process_check", "Processes using heavy CPU or memory, heaviest first. Each is classed system (macOS, root-owned or "
      "this session - never killable), app (part of an app; quitting the app is safer) or background (user program, "
      "safe for macOS to stop). Read-only.",
