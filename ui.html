@@ -412,11 +412,13 @@ pre.diff{margin:6px 0 0;padding:10px 12px;border-radius:10px;background:var(--gl
   </section>
 
   <section class="panel glass">
-    <div class="ph"><span class="ic">⏱️</span><div class="grow"><h2>CPU monitor</h2><small id="cmTxt">Notifies you when one app keeps using high CPU for hours.</small></div>
+    <div class="ph"><span class="ic">⏱️</span><div class="grow"><h2>Usage monitor</h2><small id="cmTxt">Notifies you when one app keeps using high CPU, memory or the GPU (heat) for hours.</small></div>
       <label class="switch"><input type="checkbox" id="cmToggle"><span></span></label></div>
     <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0">
       <span>Alert after</span><input id="cmHours" type="number" min="0.25" max="48" step="0.25" style="width:70px">
-      <span>hours over</span><input id="cmPct" type="number" min="5" max="1600" step="5" style="width:70px"><span>% CPU (100 = one core)</span>
+      <span>hours over</span><input id="cmPct" type="number" min="5" max="1600" step="5" style="width:70px"><span>% CPU (100 = one core),</span>
+      <input id="cmMem" type="number" min="256" max="262144" step="256" style="width:80px"><span>MB memory or</span>
+      <input id="cmGpu" type="number" min="5" max="100" step="5" style="width:60px"><span>% GPU</span>
       <button class="btn ghost sm" id="cmSave">Save</button><button class="btn ghost sm" id="cmBtn">Refresh</button></div>
     <div id="cpumon" class="empty">Not checked yet.</div>
   </section>
@@ -999,13 +1001,24 @@ async function checkCpumon(){
   try {
     const c = await api("/api/cpumon");
     $("cmToggle").checked = c.enabled; $("cmHours").value = c.hours; $("cmPct").value = c.limit;
-    $("cmTxt").textContent = c.enabled ? `On — checks every 5 min${c.running ? "" : " (not running)"}; notifies when one app stays over ${c.limit}% CPU for ${c.hours} h.`
-                                       : "Off — turn on to get a notification when one app keeps using high CPU for hours.";
-    const busy = c.busy.map(b => `<div class="app"><div class="n">${esc(b.name)}<small>${b.cpu.toFixed(0)}% now · about ${b.avg}% for ${b.hours.toFixed(1)} h · peak ${b.peak.toFixed(0)}%</small></div>
-      <span class="chip ${b.system?"system":"app"}">${b.system?"macOS":"app"}</span></div>`).join("");
+    $("cmMem").value = c.mem_limit_mb; $("cmGpu").value = c.gpu_limit;
+    $("cmTxt").textContent = c.enabled ? `On — checks every 5 min${c.running ? "" : " (not running)"}; notifies when one app stays over ${c.limit}% CPU, ${c.mem_limit_mb} MB memory or ${c.gpu_limit}% GPU for ${c.hours} h.`
+                                       : "Off — turn on to get a notification when one app keeps using high CPU, memory or the GPU for hours.";
+    const gb = mb => (mb/1024).toFixed(1) + " GB";
+    const chip = b => `<span class="chip ${b.system?"system":"app"}">${b.system?"macOS":"app"}</span>`;
+    const now = [
+      ...c.busy.map(b => [b, `${b.cpu.toFixed(0)}% CPU now · about ${b.avg}% for ${b.hours.toFixed(1)} h · peak ${b.peak.toFixed(0)}%`]),
+      ...c.memory.map(b => [b, `${gb(b.mem)} memory now · about ${gb(b.avg)} for ${b.hours.toFixed(1)} h · peak ${gb(b.peak)}`]),
+      ...c.gpu.map(b => [b, `${b.gpu.toFixed(0)}% GPU now · about ${b.avg}% for ${b.hours.toFixed(1)} h · heats the Mac`]),
+    ].map(([b, t]) => `<div class="app"><div class="n">${esc(b.name)}<small>${t} · process up ${b.running_hours} h</small></div>${chip(b)}</div>`).join("");
+    const h = c.history, seen = new Set();
+    const hist = [...h.by_memory.slice(0,8), ...h.by_gpu.slice(0,4), ...h.by_cpu.slice(0,4)].filter(a => !seen.has(a.name) && seen.add(a.name))
+      .map(a => `<div class="app"><div class="n">${esc(a.name)}<small>peak ${gb(a.peak_mem)} · avg ${gb(a.mem)} · CPU ${a.cpu}% · GPU ${a.gpu}% · seen ${a.hours} h since ${new Date(a.first*1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"})}</small></div></div>`).join("");
+    const gpuLine = c.gpu_now == null ? "" : `<div class="empty" style="margin-bottom:6px">Graphics processor ${c.gpu_now}% busy at the last check${c.gpu_now >= 70 ? " — high, this heats the Mac" : ""}.</div>`;
     const alerts = c.alerts.map(a => `<div class="app"><div class="n">${esc(a.name)}<small>${new Date(a.time*1000).toLocaleString()} · ${esc(a.message)}</small></div></div>`).join("");
     $("cpumon").className = "";
-    $("cpumon").innerHTML = (busy ? `<div class="list">${busy}</div>` : `<div class="empty">${c.enabled ? "Nothing over the limit right now." : "No data while it's off."}</div>`)
+    $("cpumon").innerHTML = gpuLine + (now ? `<div class="list">${now}</div>` : `<div class="empty">${c.enabled ? "Nothing over the limits right now." : "No data while it's off."}</div>`)
+      + (hist ? `<h3 style="margin:10px 0 4px">Last 24 h${h.gpu_avg != null ? ` · GPU ~${h.gpu_avg}% on average` : ""}</h3><div class="list">${hist}</div>` : "")
       + (alerts ? `<h3 style="margin:10px 0 4px">Recent alerts</h3><div class="list">${alerts}</div>` : "");
   } catch(e){ $("cpumon").textContent = "Failed: " + e.message; }
 }
@@ -1014,7 +1027,8 @@ async function saveCpumon(body){
   checkCpumon();
 }
 $("cmToggle").onchange = e => saveCpumon({cpu_monitor: e.target.checked});
-$("cmSave").onclick = () => saveCpumon({cpu_alert_hours: +$("cmHours").value, cpu_alert_percent: +$("cmPct").value});
+$("cmSave").onclick = () => saveCpumon({cpu_alert_hours: +$("cmHours").value, cpu_alert_percent: +$("cmPct").value,
+                                        mem_alert_mb: +$("cmMem").value, gpu_alert_percent: +$("cmGpu").value});
 $("cmBtn").onclick = checkCpumon;
 checkCpumon();
 
