@@ -381,7 +381,7 @@ class DnsCache:
 def live_connections(procs=None, conns=None):
     """Outbound connections to the internet, per process, with parent and bytes (netstat -anv, no root)."""
     procs = procs if procs is not None else proc_snapshot()
-    conns = conns if conns is not None else mg.sockets()
+    conns = conns if conns is not None else mg.fill_ipv6(mg.sockets())
     out = []
     for c in conns:
         if c["state"] in ("LISTEN",) or not c["rhost"] or c["rhost"] in ("*",) or mg.is_private(c["rhost"]):
