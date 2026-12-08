@@ -1851,8 +1851,38 @@ class TestDeepScan(TempHome):
                 mock.patch.object(mg, "cmd_security", return_value=sec), \
                 mock.patch.object(mg, "net_snapshot", return_value=SNAP(listeners=[L(22)])), \
                 mock.patch.object(mg, "signature", return_value="apple"), \
-                mock.patch.object(mg, "apps_report", return_value=([], [])):
+                mock.patch.object(mg, "apps_report", return_value=([], [])), \
+                mock.patch.object(mg, "firewall_rule_findings", return_value=[]), \
+                mock.patch.object(mg, "startup_change_findings", return_value=[]):
             return mg.deep_scan()
+
+    def test_firewall_rules_grouped_by_problem(self):
+        def rule(name, *flags, apple=False):
+            return dict(name=name, flags=list(flags), apple=apple)
+        rows = [rule("pin", "any address, any port", "program lives in a temp or Downloads folder"),
+                rule("uv", "program lives in a temp or Downloads folder", "program no longer exists: stale rule"),
+                rule("node", "lets an interpreter connect anywhere: any script it runs gets the same access"),
+                rule("curl", "lets an interpreter connect anywhere", apple=True)]
+        sec = mock.Mock(lulu_rules=mock.Mock(return_value=([], None)), lulu_audit=mock.Mock(return_value=(rows, [])))
+        with mock.patch.object(mg, "devsec_mod", return_value=sec):
+            got = {f["title"]: (f["sev"], f["detail"]) for f in mg.firewall_rule_findings()}
+        self.assertEqual(got["LuLu lets programs in temp or Downloads folders connect anywhere"], ("high", "2 rule(s): pin, uv"))
+        self.assertEqual(got["LuLu has rules for programs that no longer exist"], ("low", "1 rule(s): uv"))
+        self.assertEqual(got["LuLu lets interpreters (python, node, java, curl...) connect anywhere"][1], "1 rule(s): node")  # Apple's curl skipped
+        sec.lulu_rules.return_value = ([], "LuLu is not installed")
+        with mock.patch.object(mg, "devsec_mod", return_value=sec):
+            self.assertEqual(mg.firewall_rule_findings(), [])
+
+    def test_startup_changes_need_a_baseline(self):
+        sec = mock.Mock(persist_baseline_path=mock.Mock(return_value="/nonexistent/baseline.json"))
+        with mock.patch.object(mg, "devsec_mod", return_value=sec):
+            self.assertEqual(mg.startup_change_findings(), [])
+        change = dict(severity="critical", title="Launch agents (yours) modified: ~/Library/LaunchAgents/x.plist",
+                      time="2026-12-08T16:36:00")
+        sec.persistence_diff.return_value = [change]
+        with mock.patch.object(mg, "devsec_mod", return_value=sec), mock.patch.object(mg.os.path, "exists", return_value=True):
+            f = mg.startup_change_findings()[0]
+        self.assertEqual((f["area"], f["sev"], f["detail"]), ("startup", "medium", "changed 2026-12-08 16:36"))
 
     def test_new_since_last_deep_scan(self):
         first = self.deep([("high", "macOS firewall is OFF", "")])

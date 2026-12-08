@@ -135,6 +135,15 @@ class TestNetworkRules(TempHome):
         self.assertEqual(len(out), 1)
         self.assertEqual((out[0]["proc"], out[0]["parent"], out[0]["tx"]), ("node", "npm", 10))
 
+    def test_live_connections_complete_cut_off_ipv6(self):
+        procs = table(PR(5, "chrome"))
+        sock = SOCK(5, "2001:4860:4825:6", 443)
+        sock.update(proto="tcp6", lport=50000)
+        with mock.patch.object(mg, "sockets", return_value=[sock]), \
+                mock.patch.object(mg, "ipv6_full_addrs", return_value={(5, 50000): "2001:4860:4825:6::5f"}):
+            out = sec.live_connections(procs)
+        self.assertEqual(out[0]["rhost"], "2001:4860:4825:6::5f")
+
     def test_ollama_exposure(self):
         procs = table(PR(7, "ollama"))
         conns = [SOCK(7, "*", None, proc="ollama", state="LISTEN", lhost="*", lport=11434),

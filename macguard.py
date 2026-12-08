@@ -1656,6 +1656,18 @@ def ipv6_full_addrs():
     return full
 
 
+def fill_ipv6(socks):
+    """Replace netstat's cut-off IPv6 remote addresses with the full ones from lsof, in place. Without this a
+    short form like 2607:6bc0::10 never resolves, so every IPv6 connection looks like 'an IP with no DNS name'."""
+    if any(":" in s["rhost"] and len(s["rhost"]) >= 16 for s in socks):
+        full = ipv6_full_addrs()
+        for s in socks:
+            f = full.get((s["pid"], s["lport"]))
+            if f and ":" in s["rhost"] and f.startswith(s["rhost"].rstrip(":")):
+                s["rhost"] = f
+    return socks
+
+
 class NetRecorder:
     """Turns repeated socket-table samples into per-day counts: new connections, bytes, first/last seen."""
 
@@ -1673,12 +1685,7 @@ class NetRecorder:
         socks = sockets()
         exes = {p["pid"]: p["exe"] for p in process_table()}
         listen = {s["lport"] for s in socks if s["state"] == "LISTEN"}
-        if any(":" in s["rhost"] and len(s["rhost"]) >= 16 for s in socks):
-            full = ipv6_full_addrs()
-            for s in socks:
-                f = full.get((s["pid"], s["lport"]))
-                if f and ":" in s["rhost"] and f.startswith(s["rhost"].rstrip(":")):
-                    s["rhost"] = f
+        fill_ipv6(socks)
         agg, seen = {}, {}
         for s in socks:
             if s["state"] not in LIVE_STATES or s["rhost"] in ("*", "") or s["rhost"].startswith("127.") or s["rhost"] == "::1":
@@ -2116,6 +2123,53 @@ def health_score(findings, disk):
     return max(0, min(100, score))
 
 
+def _names(rows, n=4):
+    names = sorted({r["name"] for r in rows})
+    return ", ".join(names[:n]) + (f" and {len(names) - n} more" if len(names) > n else "")
+
+
+def firewall_rule_findings():
+    """LuLu allow rules grouped by problem (read-only; empty when LuLu isn't installed or its rules aren't readable)."""
+    try:
+        sec = devsec_mod()
+        rules, err = sec.lulu_rules()
+        if err:
+            return []
+        rows = [r for r in sec.lulu_audit(rules)[0] if not r["apple"]]
+    except Exception:  # an audit problem must not break the whole deep scan
+        return []
+    fix = "LuLu > Rules: delete these rules (macguard lulu lists them with their UUIDs)"
+    groups = [
+        ("high", "temp or Downloads folder", "LuLu lets programs in temp or Downloads folders connect anywhere"),
+        ("medium", "unsigned program", "LuLu lets unsigned programs connect"),
+        ("low", "lets an interpreter connect anywhere", "LuLu lets interpreters (python, node, java, curl...) connect anywhere"),
+        ("low", "no longer exists", "LuLu has rules for programs that no longer exist"),
+        ("low", "expired", "LuLu temporary permissions have expired"),
+    ]
+    out = []
+    for sev, flag, title in groups:
+        hit = [r for r in rows if any(flag in f for f in r["flags"])]
+        if hit:
+            out.append(dict(area="firewall", sev=sev, title=title, detail=f"{len(hit)} rule(s): {_names(hit)}", fix=fix))
+    return out
+
+
+def startup_change_findings():
+    """Launch agents, login items, shell configs, hosts... changed since the saved baseline (needs one to exist)."""
+    try:
+        sec = devsec_mod()
+        path = sec.persist_baseline_path()
+        if not os.path.exists(path):
+            return []
+        changes = sec.persistence_diff(sec.load_json(path, {"files": {}}), sec.persistence_snapshot())
+    except Exception:
+        return []
+    sev = {"critical": "medium", "warning": "low"}
+    fix = "If you made these changes, accept them: macguard persist --snapshot. If not, look at the diff: macguard persist --diff"
+    return [dict(area="startup", sev=sev.get(c["severity"], "info"), title=c["title"],
+                 detail=f"changed {c['time'][:16].replace('T', ' ')}", fix=fix) for c in changes]
+
+
 def deep_scan(traffic=False, stale_days=30):
     """Every check in one pass, normalised into one prioritised list with fixes and 'new since last time'."""
     space = space_report(stale_days)
@@ -2132,6 +2186,7 @@ def deep_scan(traffic=False, stale_days=30):
     add("apps", app_findings)
     if traffic:
         add("traffic", analyze_traffic(traffic_sample(6), 6))
+    findings += firewall_rule_findings() + startup_change_findings()
     d = space["disk"]
     if d["low"]:
         findings.append(dict(area="disk", sev="high" if d["critical"] else "medium",
