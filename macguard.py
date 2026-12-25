@@ -4522,6 +4522,12 @@ def cmd_ui(args):
         end_ui_session()
 
 
+def cmd_gamedev(args):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import macguard_gamedev
+    macguard_gamedev.cmd(args)
+
+
 def cmd_mcp(args):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import macguard_mcp
@@ -4712,6 +4718,13 @@ def main():
     sub.add_parser("focus-timer", help=argparse.SUPPRESS).set_defaults(fn=cmd_focus_timer)
     p = sub.add_parser("ready", help="ready for shutdown: report, and --apply to prepare")
     p.add_argument("--apply", action="store_true"); p.add_argument("--yes", action="store_true"); p.set_defaults(fn=cmd_ready)
+    p = sub.add_parser("gamedev", help="ready for Unity game development and iPhone builds")
+    p.add_argument("action", nargs="?", choices=["check", "on", "off"], default="check",
+                   help="check (default); on: game guard + developer mode; off: put it back")
+    p.add_argument("project", nargs="?", help="the game repo (finds the Unity project inside)")
+    p.add_argument("--hours", type=float, default=8, help="how long the game guard lasts (on)")
+    p.add_argument("--fix", action="store_true", help="add .metadata_never_index to Library, Builds and media")
+    p.set_defaults(fn=cmd_gamedev)
     p = sub.add_parser("devmode", help="one switch for dev work: stop, pause, no animations, stay awake")
     p.add_argument("action", nargs="?", choices=["status", "on", "off"], default="status")
     p.add_argument("--skip", help="leave parts out: stop,pause,motion,awake"); p.add_argument("--yes", action="store_true")
