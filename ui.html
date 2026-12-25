@@ -817,7 +817,7 @@ async function deepScan(){
       navigator.clipboard?.writeText(el.textContent.replace(/^→\s*/, "")).then(() => toast("Copied"), () => {}); });
     showDisk(r.disk); items = r.items; picked = new Set(items.filter(i=>i.risk==="safe").map(i=>i.id)); open = null; renderItems();
     if ($("deepClean")) $("deepClean").onclick = () => $("cleanBtn").click();
-    issues.sec = r.findings.filter(f => f.area==="security" && (f.sev==="high"||f.sev==="medium")).length;
+    issues.sec = r.findings.filter(f => ["security","firewall","startup"].includes(f.area) && (f.sev==="high"||f.sev==="medium")).length;
     issues.net = r.findings.filter(f => f.area==="network" && (f.sev==="high"||f.sev==="medium")).length;
     issues.apps = r.findings.filter(f => f.area==="apps" && (f.sev==="high"||f.sev==="medium")).length; countIssues();
     $("when").textContent = "Deep scan " + new Date().toLocaleTimeString();
